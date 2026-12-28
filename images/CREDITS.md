@@ -35,5 +35,5 @@ Frames of an animation are placed side by side in one row, facing right.
 | `menu.bmp` | 1 | 1920x1080 |
 | `highscores.bmp` | 1 | 1920x1080 |
 | `combo.bmp` | 7 | 700x100 |
-| `hit/hit.bmp` | 10 | 6300x100 |
+| `hit/hit.bmp` | 63 | 6300x100 |
 | `hit/x.bmp`, `hit/0.bmp` ... `hit/9.bmp` | 1 each | 32x32 |
