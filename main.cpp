@@ -1,29 +1,26 @@
-#define _USE_MATH_DEFINES
-#include <SDL2/SDL.h>
+#include <SDL.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// config
-#define LOGICAL_WIDTH 640
+// The game is drawn on a surface of this height, then scaled to the window
 #define LOGICAL_HEIGHT 480
-#define WINDOW_SCALE 1.8
-#define SCREEN_WIDTH (int)(LOGICAL_WIDTH * WINDOW_SCALE)
-#define SCREEN_HEIGHT (int)(LOGICAL_HEIGHT * WINDOW_SCALE)
 
 #define GRAVITY 1900.0
 
-// PLAYER BOUNDARY
+// Walkable area: top edge for the player, for enemies, and the shared bottom edge
 #define FLOOR_MIN_Y 230
-// ENEMY BOUNDARY
 #define ENEMY_MIN_Y 340
 #define FLOOR_MAX_Y 470
 
-// DEATH DELAY (Seconds)
+// Seconds between the player dying and the name screen
 #define DEATH_DELAY 10.0
 
 #define MAX_PROJECTILES 20
+#define MAX_STAGE_OBJECTS 200
+#define MAX_SCORES 100
+#define BG_LAYERS 8
 
 enum GameState {
     STATE_MENU,
@@ -37,7 +34,6 @@ enum EntityState {
     IDLE,
     WALK,
     RUN,
-    JUMP,
     ATTACK_LIGHT,
     ATTACK_HEAVY,
     ATTACK_SPECIAL,
@@ -62,6 +58,7 @@ typedef struct {
     EnemyType type;
     double stateTimer;
     double enemyattackcooldown;
+    int fireSpawned; // dragon: fireball already released in this attack
     int active;
     int facing;
 } Entity;
@@ -79,13 +76,14 @@ typedef struct {
 typedef struct {
     SDL_Surface *img;
     double scrollSpeed;
-    int yOffset;
 } ParallaxLayer;
 
 typedef struct {
-    // High Score Data
+    // Name entry
     char playerName[32];
     int nameLen;
+    int keyRepeat; // last key press was an auto-repeat of a held key
+    int won;       // the last game ended with a win
 
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -100,7 +98,7 @@ typedef struct {
     int logicalW;
     int logicalH;
 
-    ParallaxLayer bgLayers[8];
+    ParallaxLayer bgLayers[BG_LAYERS];
 
     // Player Sprites
     SDL_Surface *pIdle_R, *pIdle_L;
@@ -120,28 +118,22 @@ typedef struct {
     SDL_Surface *pHurt_R, *pHurt_L;
     SDL_Surface *pDead_R, *pDead_L;
 
-    // Enemy Sprites
-    SDL_Surface *eWalk;
-    SDL_Surface *eAtk;
-    SDL_Surface *eHurt;
-    SDL_Surface *eDead;
-
     // Dragon
-    SDL_Surface *dIdle_L, *dIdle_R, *dWalk_L, *dWalk_R, *dAtk_L, *dAtk_R;
-    SDL_Surface *dFire_L, *dFire_R, *dHurt_L, *dHurt_R, *dDead_L, *dDead_R;
+    SDL_Surface *dIdle_R, *dIdle_L, *dWalk_R, *dWalk_L, *dAtk_R, *dAtk_L;
+    SDL_Surface *dFire_R, *dFire_L, *dHurt_R, *dHurt_L, *dDead_R, *dDead_L;
 
     // Lizard
-    SDL_Surface *lIdle_L, *lIdle_R, *lWalk_L, *lWalk_R, *lAtk_L, *lAtk_R;
-    SDL_Surface *lHurt_L, *lHurt_R, *lDead_L, *lDead_R;
+    SDL_Surface *lIdle_R, *lIdle_L, *lWalk_R, *lWalk_L, *lAtk_R, *lAtk_L;
+    SDL_Surface *lHurt_R, *lHurt_L, *lDead_R, *lDead_L;
 
     // Demon
-    SDL_Surface *dmIdle_L, *dmIdle_R, *dmWalk_L, *dmWalk_R, *dmAtk_L, *dmAtk_R;
-    SDL_Surface *dmHurt_L, *dmHurt_R, *dmDead_L, *dmDead_R;
+    SDL_Surface *dmIdle_R, *dmIdle_L, *dmWalk_R, *dmWalk_L, *dmAtk_R, *dmAtk_L;
+    SDL_Surface *dmHurt_R, *dmHurt_L, *dmDead_R, *dmDead_L;
 
     // Projectiles
     Projectile projectiles[MAX_PROJECTILES];
 
-    int t1, t2;
+    Uint32 t1, t2;
     double delta, worldTime;
     int quit;
     GameState globalState;
@@ -151,7 +143,7 @@ typedef struct {
     int score;
     double cameraX;
     int stageWidth;
-    int black, green, darkGreen, red, blue, white, yellow;
+    Uint32 black, green, darkGreen, red, blue;
 
     // Rocks
     SDL_Surface *rockImg;
@@ -181,25 +173,36 @@ typedef struct {
 
 // TOOLS
 
-void DrawString(SDL_Surface *screen, int x, int y, const char *text, SDL_Surface *charset) {
-    int px, py, c;
-    SDL_Rect s, d;
-    s.w = 8;
-    s.h = 8;
-    d.w = 8;
-    d.h = 8;
+int IsAttacking(EntityState state) {
+    return state == ATTACK_LIGHT || state == ATTACK_HEAVY || state == ATTACK_SPECIAL ||
+           state == ATTACK_SPECIAL2 || state == DASH_ATTACK;
+}
+
+// The font image is a 16x16 grid of 8x8 characters in ASCII order.
+// Each character gets a black shadow so it stays readable on any background.
+void DrawStringScaled(SDL_Surface *screen, int x, int y, const char *text, SDL_Surface *charset,
+                      int scale) {
     while (*text) {
-        c = *text & 255;
-        px = (c % 16) * 8;
-        py = (c / 16) * 8;
-        s.x = px;
-        s.y = py;
-        d.x = x;
-        d.y = y;
-        SDL_BlitSurface(charset, &s, screen, &d);
-        x += 8;
+        int c = *text & 255;
+        SDL_Rect s = {(c % 16) * 8, (c / 16) * 8, 8, 8};
+        SDL_Rect shadow = {x + scale, y + scale, 8 * scale, 8 * scale};
+        SDL_Rect d = {x, y, 8 * scale, 8 * scale};
+        SDL_SetSurfaceColorMod(charset, 0, 0, 0);
+        SDL_BlitScaled(charset, &s, screen, &shadow);
+        SDL_SetSurfaceColorMod(charset, 255, 255, 255);
+        SDL_BlitScaled(charset, &s, screen, &d);
+        x += 8 * scale;
         text++;
     }
+}
+
+void DrawString(SDL_Surface *screen, int x, int y, const char *text, SDL_Surface *charset) {
+    DrawStringScaled(screen, x, y, text, charset, 1);
+}
+
+void DrawStringCentered(GameContext *ctx, int y, const char *text, int scale) {
+    int width = (int)strlen(text) * 8 * scale;
+    DrawStringScaled(ctx->screen, (ctx->logicalW - width) / 2, y, text, ctx->charset, scale);
 }
 
 void DrawBox(SDL_Surface *screen, int x, int y, int w, int h, Uint32 fill) {
@@ -207,34 +210,59 @@ void DrawBox(SDL_Surface *screen, int x, int y, int w, int h, Uint32 fill) {
     SDL_FillRect(screen, &r, fill);
 }
 
+// Loads images/<relPath>, or images/placeholder/<relPath> if the first file is missing.
+// The result always has 4 bytes per pixel, so pixels can be accessed as Uint32.
+SDL_Surface *LoadImage(const char *relPath) {
+    char path[256];
+    snprintf(path, sizeof(path), "images/%s", relPath);
+    SDL_Surface *raw = SDL_LoadBMP(path);
+    if (!raw) {
+        snprintf(path, sizeof(path), "images/placeholder/%s", relPath);
+        raw = SDL_LoadBMP(path);
+    }
+    if (!raw)
+        return NULL;
+    SDL_Surface *converted = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_ARGB8888, 0);
+    SDL_FreeSurface(raw);
+    return converted;
+}
+
+// Makes the color of the top-left pixel transparent
 void AutoColorKey(SDL_Surface *s) {
     if (!s)
         return;
     if (SDL_LockSurface(s) < 0)
         return;
-    Uint32 *pixels = (Uint32 *)s->pixels;
-    Uint32 keyColor = pixels[0];
+    Uint32 keyColor = *(Uint32 *)s->pixels;
     SDL_UnlockSurface(s);
     SDL_SetColorKey(s, SDL_TRUE, keyColor);
 }
 
+SDL_Surface *LoadSprite(const char *relPath) {
+    SDL_Surface *s = LoadImage(relPath);
+    AutoColorKey(s);
+    return s;
+}
+
+// Returns a scaled copy and frees the source
 SDL_Surface *ScaleSurface(SDL_Surface *src, float ratio) {
     if (!src)
         return NULL;
-    AutoColorKey(src);
     int newW = (int)(src->w * ratio);
     int newH = (int)(src->h * ratio);
     SDL_Surface *dest =
         SDL_CreateRGBSurface(0, newW, newH, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
-    if (!dest)
+    if (!dest) {
+        SDL_FreeSurface(src);
         return NULL;
+    }
     SDL_Rect destRect = {0, 0, newW, newH};
     SDL_BlitScaled(src, NULL, dest, &destRect);
     SDL_FreeSurface(src);
     return dest;
 }
 
-//  FLIP FUNCTION
+// Mirrors every frame of a sprite sheet but keeps the frames in the same order
 SDL_Surface *FlipAnim(SDL_Surface *sfc, int frames) {
     if (!sfc)
         return NULL;
@@ -258,13 +286,16 @@ SDL_Surface *FlipAnim(SDL_Surface *sfc, int frames) {
 
     int frameW = sfc->w / frames;
     int h = sfc->h;
+    // A row can be longer in memory than the visible width, so step by pitch
+    int srcRow = sfc->pitch / 4;
+    int dstRow = result->pitch / 4;
 
     for (int f = 0; f < frames; f++) {
         int offset = f * frameW;
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < frameW; x++) {
-                int srcIdx = y * sfc->w + (offset + x);
-                int dstIdx = y * sfc->w + (offset + (frameW - 1 - x));
+                int srcIdx = y * srcRow + offset + x;
+                int dstIdx = y * dstRow + offset + (frameW - 1 - x);
                 dstPixels[dstIdx] = srcPixels[srcIdx];
             }
         }
@@ -276,18 +307,16 @@ SDL_Surface *FlipAnim(SDL_Surface *sfc, int frames) {
     return result;
 }
 
-SDL_Surface *FlipSurface(SDL_Surface *sfc) { return FlipAnim(sfc, 1); }
-
+// Joins <basePath>1.bmp, <basePath>2.bmp, ... into one sprite sheet
 SDL_Surface *LoadStitchedAnim(const char *basePath, int frames) {
     char path[256];
     SDL_Surface *stitched = NULL;
     int w = 0, h = 0;
     for (int i = 1; i <= frames; i++) {
         snprintf(path, 256, "%s%d.bmp", basePath, i);
-        SDL_Surface *tmp = SDL_LoadBMP(path);
+        SDL_Surface *tmp = LoadSprite(path);
         if (!tmp)
             continue;
-        AutoColorKey(tmp);
         if (i == 1) {
             w = tmp->w;
             h = tmp->h;
@@ -307,7 +336,7 @@ SDL_Surface *LoadStitchedAnim(const char *basePath, int frames) {
     return stitched;
 }
 
-//  HIGH SCORE SYSTEM
+// HIGH SCORE SYSTEM
 
 typedef struct {
     char name[32];
@@ -328,27 +357,44 @@ int compareScores(const void *a, const void *b) {
     return sb->score - sa->score;
 }
 
+// Reads one "name score" line. The score is after the last space, so names may contain spaces.
+int ParseScoreLine(const char *line, HighScore *out) {
+    const char *lastSpace = strrchr(line, ' ');
+    if (!lastSpace || lastSpace == line)
+        return 0;
+    if (sscanf(lastSpace, "%d", &out->score) != 1)
+        return 0;
+    snprintf(out->name, sizeof(out->name), "%.*s", (int)(lastSpace - line), line);
+    return 1;
+}
+
 void DrawHighScores(GameContext *ctx) {
     if (ctx->highscoresBg) {
         SDL_Rect destRect = {0, 0, ctx->logicalW, ctx->logicalH};
         SDL_BlitScaled(ctx->highscoresBg, NULL, ctx->screen, &destRect);
     } else {
         SDL_FillRect(ctx->screen, NULL, 0x1a1a2e);
+        DrawStringCentered(ctx, 60, "HIGH SCORES", 5);
     }
+    DrawStringCentered(ctx, 420, "PRESS ESC TO RETURN", 1);
 
     FILE *f = fopen("scores.txt", "r");
     if (!f) {
-        DrawString(ctx->screen, 200, 100, "NO SCORES YET", ctx->charset);
-        DrawString(ctx->screen, 180, 400, "PRESS ESC TO RETURN", ctx->charset);
+        DrawStringCentered(ctx, 200, "NO SCORES YET", 2);
         return;
     }
 
-    HighScore scores[100];
+    HighScore scores[MAX_SCORES];
     int count = 0;
-    while (fscanf(f, "%31s %d", scores[count].name, &scores[count].score) == 2) {
-        count++;
-        if (count >= 100)
-            break;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (count == MAX_SCORES) {
+            // Array full: drop the lowest score to make room
+            qsort(scores, count, sizeof(HighScore), compareScores);
+            count--;
+        }
+        if (ParseScoreLine(line, &scores[count]))
+            count++;
     }
     fclose(f);
 
@@ -357,15 +403,10 @@ void DrawHighScores(GameContext *ctx) {
     int y = 150;
     char buf[64];
     for (int i = 0; i < count && i < 10; i++) {
-        snprintf(buf, 64, "%d. %s  %d", i + 1, scores[i].name, scores[i].score);
-        int textLen = strlen(buf);
-        int textWidth = textLen * 8;
-        int centerX = (ctx->logicalW - textWidth) / 2;
-        DrawString(ctx->screen, centerX, y, buf, ctx->charset);
+        snprintf(buf, 64, "%d. %.31s  %d", i + 1, scores[i].name, scores[i].score);
+        DrawStringCentered(ctx, y, buf, 2);
         y += 25;
     }
-
-    DrawString(ctx->screen, 180, 400, "PRESS ESC TO RETURN", ctx->charset);
 }
 
 // PROJECTILE FUNCTIONS
@@ -435,9 +476,12 @@ void DrawProjectiles(GameContext *ctx) {
             continue;
 
         Projectile *proj = &ctx->projectiles[i];
-        SDL_Surface *fireAnim = (proj->facing == 1) ? ctx->dFire_L : ctx->dFire_R;
+        SDL_Surface *fireAnim = (proj->facing == 1) ? ctx->dFire_R : ctx->dFire_L;
 
-        if (fireAnim) {
+        if (!fireAnim) {
+            DrawBox(ctx->screen, (int)(proj->x - ctx->cameraX) - 10, (int)proj->y - 30, 20, 10,
+                    ctx->red);
+        } else {
             int fFrames = 9;
             double animSpeed = 0.1;
             int currentFrame = (int)(ctx->worldTime / animSpeed) % fFrames;
@@ -457,14 +501,28 @@ void DrawProjectiles(GameContext *ctx) {
 
 // FILE I/O
 
+void FreeStage(GameContext *ctx) {
+    free(ctx->obstacles);
+    free(ctx->enemies);
+    ctx->obstacles = NULL;
+    ctx->enemies = NULL;
+    ctx->obstacleCount = 0;
+    ctx->enemyCount = 0;
+}
+
+// Stage format is described in STAGE_FORMAT.md. Returns 0 if the file is missing or invalid.
 int load_stage(GameContext *ctx, const char *filename) {
     FILE *file = fopen(filename, "r");
-    if (file == NULL)
+    if (file == NULL) {
+        printf("Cannot open %s\n", filename);
         return 0;
+    }
 
     int totalObjects;
     // Read Width and Total Object Count (Enemies + Rocks)
-    if (fscanf(file, "%d %d", &ctx->stageWidth, &totalObjects) != 2) {
+    if (fscanf(file, "%d %d", &ctx->stageWidth, &totalObjects) != 2 || ctx->stageWidth <= 0 ||
+        totalObjects < 0 || totalObjects > MAX_STAGE_OBJECTS) {
+        printf("%s: invalid first line\n", filename);
         fclose(file);
         return 0;
     }
@@ -476,7 +534,11 @@ int load_stage(GameContext *ctx, const char *filename) {
     long dataStartPos = ftell(file);
 
     for (int i = 0; i < totalObjects; i++) {
-        fscanf(file, "%d %d %d", &type, &sx, &sy);
+        if (fscanf(file, "%d %d %d", &type, &sx, &sy) != 3) {
+            printf("%s: expected %d objects, found %d\n", filename, totalObjects, i);
+            totalObjects = i;
+            break;
+        }
         if (type == 0)
             countRocks++;
         else
@@ -484,37 +546,31 @@ int load_stage(GameContext *ctx, const char *filename) {
     }
 
     // Allocate Memory
+    FreeStage(ctx);
+    ctx->obstacles = (Obstacle *)malloc(countRocks * sizeof(Obstacle));
+    ctx->enemies = (Entity *)malloc(countEnemies * sizeof(Entity));
+    if ((countRocks > 0 && !ctx->obstacles) || (countEnemies > 0 && !ctx->enemies)) {
+        fclose(file);
+        return 0;
+    }
     ctx->obstacleCount = countRocks;
     ctx->enemyCount = countEnemies;
 
-    if (ctx->obstacles)
-        free(ctx->obstacles);
-    if (countRocks > 0)
-        ctx->obstacles = (Obstacle *)malloc(countRocks * sizeof(Obstacle));
-    else
-        ctx->obstacles = NULL;
-
-    if (ctx->enemies)
-        free(ctx->enemies);
-    if (countEnemies > 0)
-        ctx->enemies = (Entity *)malloc(countEnemies * sizeof(Entity));
-    else
-        ctx->enemies = NULL;
-
-    // Load Data
+    // Second pass: load the objects
     fseek(file, dataStartPos, SEEK_SET);
 
     int eIdx = 0;
     int rIdx = 0;
 
     for (int i = 0; i < totalObjects; i++) {
-        fscanf(file, "%d %d %d", &type, &sx, &sy);
+        if (fscanf(file, "%d %d %d", &type, &sx, &sy) != 3)
+            break;
 
         if (type == 0) {
             // LOAD ROCK
             ctx->obstacles[rIdx].x = (double)sx;
             ctx->obstacles[rIdx].y = (double)sy;
-            ctx->obstacles[rIdx].w = 60; // Sized small for collision
+            ctx->obstacles[rIdx].w = 60; // Collision box, smaller than the image
             ctx->obstacles[rIdx].h = 25;
             rIdx++;
         } else {
@@ -550,6 +606,7 @@ int load_stage(GameContext *ctx, const char *filename) {
             e->state = IDLE;
             e->stateTimer = 0;
             e->enemyattackcooldown = 0;
+            e->fireSpawned = 0;
             e->active = 1;
             e->facing = -1;
             eIdx++;
@@ -561,11 +618,9 @@ int load_stage(GameContext *ctx, const char *filename) {
 
 void ResetGame(GameContext *ctx) {
     if (!load_stage(ctx, "stage.txt")) {
+        // No usable stage: play an empty one
+        FreeStage(ctx);
         ctx->stageWidth = 3000;
-        ctx->enemyCount = 0;
-        if (ctx->enemies)
-            free(ctx->enemies);
-        ctx->enemies = NULL;
     }
     ctx->score = 0;
     ctx->worldTime = 0;
@@ -581,13 +636,16 @@ void ResetGame(GameContext *ctx) {
     ctx->player.state = IDLE;
     ctx->player.active = 1;
     ctx->player.facing = 1;
+    ctx->player.stateTimer = 0;
+    ctx->t1 = SDL_GetTicks();
 
-    // Reset buffer
+    // Reset combo and streak
     ctx->comboCount = 0;
     ctx->comboTimer = 0;
     ctx->comboTextTimer = 0;
     ctx->devMode = 0;
     ctx->hitStreak = 0;
+    ctx->hitStreakTimer = 0;
 
     // Clear all projectiles
     for (int i = 0; i < MAX_PROJECTILES; i++) {
@@ -607,91 +665,97 @@ void DrawEntity(GameContext *ctx, Entity *e) {
     if (e->type == DEMON) {
         int useRight = (e->facing == 1);
         if (e->state == DEAD) {
-            currentAnim = useRight ? ctx->dmDead_L : ctx->dmDead_R;
+            currentAnim = useRight ? ctx->dmDead_R : ctx->dmDead_L;
             frames = 6;
             speed = 150;
             loop = 0;
         } else if (e->state == HURT) {
-            currentAnim = useRight ? ctx->dmHurt_L : ctx->dmHurt_R;
+            currentAnim = useRight ? ctx->dmHurt_R : ctx->dmHurt_L;
             frames = 2;
             speed = 150;
         } else if (e->state == ATTACK_SPECIAL || e->state == ATTACK_LIGHT) {
-            currentAnim = useRight ? ctx->dmAtk_L : ctx->dmAtk_R;
-            frames = 5;
+            currentAnim = useRight ? ctx->dmAtk_R : ctx->dmAtk_L;
+            frames = 4;
             speed = 100;
             loop = 0;
         } else if (fabs(e->vx) > 10 || fabs(e->vy) > 10 || e->state == WALK || e->state == RUN) {
-            currentAnim = useRight ? ctx->dmWalk_L : ctx->dmWalk_R;
+            currentAnim = useRight ? ctx->dmWalk_R : ctx->dmWalk_L;
             frames = 6;
             speed = 120;
         } else {
-            currentAnim = useRight ? ctx->dmIdle_L : ctx->dmIdle_R;
+            currentAnim = useRight ? ctx->dmIdle_R : ctx->dmIdle_L;
             frames = 3;
             speed = 200;
         }
-        if (!currentAnim)
-            currentAnim = useRight ? ctx->dmIdle_L : ctx->dmIdle_R;
+        if (!currentAnim) {
+            currentAnim = useRight ? ctx->dmIdle_R : ctx->dmIdle_L;
+            frames = 3;
+        }
     } else if (e->type == SMALL_DRAGON) {
         int useRight = (e->facing == 1);
         if (e->state == DEAD) {
-            currentAnim = useRight ? ctx->dDead_L : ctx->dDead_R;
+            currentAnim = useRight ? ctx->dDead_R : ctx->dDead_L;
             frames = 4;
             speed = 200;
             loop = 0;
         } else if (e->state == HURT) {
-            currentAnim = useRight ? ctx->dHurt_L : ctx->dHurt_R;
+            currentAnim = useRight ? ctx->dHurt_R : ctx->dHurt_L;
             frames = 2;
             speed = 150;
         } else if (e->state == ATTACK_LIGHT) {
-            currentAnim = useRight ? ctx->dAtk_L : ctx->dAtk_R;
+            currentAnim = useRight ? ctx->dAtk_R : ctx->dAtk_L;
             frames = 3;
             speed = 100;
             loop = 0;
         } else if (e->state == ATTACK_SPECIAL) {
-            currentAnim = useRight ? ctx->dAtk_L : ctx->dAtk_R;
+            currentAnim = useRight ? ctx->dAtk_R : ctx->dAtk_L;
             frames = 3;
             speed = 100;
             loop = 1;
         } else if (fabs(e->vx) > 10 || fabs(e->vy) > 10 || e->state == WALK) {
-            currentAnim = useRight ? ctx->dWalk_L : ctx->dWalk_R;
+            currentAnim = useRight ? ctx->dWalk_R : ctx->dWalk_L;
             frames = 4;
             speed = 150;
         } else {
-            currentAnim = useRight ? ctx->dIdle_L : ctx->dIdle_R;
+            currentAnim = useRight ? ctx->dIdle_R : ctx->dIdle_L;
             frames = 3;
             speed = 200;
         }
-        if (!currentAnim)
-            currentAnim = useRight ? ctx->dIdle_L : ctx->dIdle_R;
+        if (!currentAnim) {
+            currentAnim = useRight ? ctx->dIdle_R : ctx->dIdle_L;
+            frames = 3;
+        }
     } else if (e->type == CHARGER) {
         int useRight = (e->facing == 1);
         if (e->state == DEAD) {
-            currentAnim = useRight ? ctx->lDead_L : ctx->lDead_R;
+            currentAnim = useRight ? ctx->lDead_R : ctx->lDead_L;
             frames = 6;
             speed = 150;
             loop = 0;
         } else if (e->state == HURT) {
-            currentAnim = useRight ? ctx->lHurt_L : ctx->lHurt_R;
+            currentAnim = useRight ? ctx->lHurt_R : ctx->lHurt_L;
             frames = 2;
             speed = 150;
         } else if (e->state == ATTACK_SPECIAL || e->state == ATTACK_LIGHT) {
-            currentAnim = useRight ? ctx->lAtk_L : ctx->lAtk_R;
+            currentAnim = useRight ? ctx->lAtk_R : ctx->lAtk_L;
             frames = 5;
             speed = 80;
             loop = 0;
         } else if (fabs(e->vx) > 10 || fabs(e->vy) > 10 || e->state == RUN || e->state == WALK) {
-            currentAnim = useRight ? ctx->lWalk_L : ctx->lWalk_R;
+            currentAnim = useRight ? ctx->lWalk_R : ctx->lWalk_L;
             frames = 6;
             speed = 120;
         } else {
-            currentAnim = useRight ? ctx->lIdle_L : ctx->lIdle_R;
+            currentAnim = useRight ? ctx->lIdle_R : ctx->lIdle_L;
             frames = 3;
             speed = 200;
         }
-        if (!currentAnim)
-            currentAnim = useRight ? ctx->lIdle_L : ctx->lIdle_R;
+        if (!currentAnim) {
+            currentAnim = useRight ? ctx->lIdle_R : ctx->lIdle_L;
+            frames = 3;
+        }
     } else {
-        // PLAYER LOGIC
+        // The player and CHASER enemies share the samurai sprites
         int useRight = (e->facing == 1);
         if (e->state == DEAD) {
             currentAnim = useRight ? ctx->pDead_R : ctx->pDead_L;
@@ -730,9 +794,9 @@ void DrawEntity(GameContext *ctx, Entity *e) {
         }
         // DASH ATTACK
         else if (e->state == DASH_ATTACK) {
-            currentAnim = useRight ? ctx->pRun_R : ctx->pRun_L; // Reuse run sprite
+            currentAnim = useRight ? ctx->pRun_R : ctx->pRun_L; // Same sheet as running
             frames = 8;
-            speed = 30; // Very fast
+            speed = 30;
         }
 
         else if (e->state == SHIELD) {
@@ -772,15 +836,10 @@ void DrawEntity(GameContext *ctx, Entity *e) {
                     } else {
                         currentFrame = frames - 1;
                     }
-
-                    if (e->facing == -1) {
-                        currentFrame = (frames - 1) - currentFrame;
-                    }
                 } else {
                     currentFrame = frames - 1;
                 }
-            } else if (e->state == ATTACK_LIGHT || e->state == ATTACK_HEAVY ||
-                       e->state == ATTACK_SPECIAL || e->state == ATTACK_SPECIAL2) {
+            } else if (IsAttacking(e->state)) {
                 double maxDur = 0.5;
                 if (e->state == ATTACK_LIGHT)
                     maxDur = 0.35;
@@ -800,8 +859,8 @@ void DrawEntity(GameContext *ctx, Entity *e) {
                 currentFrame = (int)(progress * frames);
                 if (currentFrame >= frames)
                     currentFrame = frames - 1;
-            } else if (e->z > 0 && e->type != SMALL_DRAGON && e->state != ATTACK_LIGHT &&
-                       e->state != ATTACK_HEAVY) {
+            } else if (e->z > 0) {
+                // Jump frame depends on vertical speed
                 if (e->vz > 200)
                     currentFrame = 0;
                 else if (e->vz > 0)
@@ -848,19 +907,19 @@ void DrawEntity(GameContext *ctx, Entity *e) {
 
 // LOGIC
 
-// Combo Helpers
+// Remembers the last 10 keys (1 = Q, 2 = E, 3 = W). A pause over 1 second clears them.
 void AddComboInput(GameContext *ctx, int inputType) {
     if (ctx->comboTimer > 1.0) {
         ctx->comboCount = 0;
     }
     if (ctx->comboCount < 10) {
         ctx->comboBuffer[ctx->comboCount++] = inputType;
-        ctx->comboTimer = 0.0;
     } else {
         for (int i = 0; i < 9; i++)
             ctx->comboBuffer[i] = ctx->comboBuffer[i + 1];
         ctx->comboBuffer[9] = inputType;
     }
+    ctx->comboTimer = 0.0;
 }
 
 int CheckComboPattern(GameContext *ctx, int len, int *pattern) {
@@ -882,25 +941,19 @@ void HandleInput(GameContext *ctx) {
             ctx->quit = 1;
 
         if (e.type == SDL_KEYDOWN) {
-            // Toggle Developer Mode
-            if (e.key.keysym.sym == SDLK_p) {
-                ctx->devMode = !ctx->devMode;
-            }
-
-            // Register W for combos (3)
-            if (e.key.keysym.sym == SDLK_w)
-                AddComboInput(ctx, 3);
+            ctx->keyRepeat = e.key.repeat;
 
             if (e.key.keysym.sym == SDLK_ESCAPE) {
                 if (ctx->globalState == STATE_GAME)
                     ctx->quit = 1;
                 else if (ctx->globalState == STATE_MENU)
                     ctx->quit = 1;
-                else
+                else {
+                    if (ctx->globalState == STATE_NAME_INPUT)
+                        SDL_StopTextInput();
                     ctx->globalState = STATE_MENU;
-            }
-
-            if (ctx->globalState == STATE_NAME_INPUT) {
+                }
+            } else if (ctx->globalState == STATE_NAME_INPUT) {
                 if (e.key.keysym.sym == SDLK_BACKSPACE && ctx->nameLen > 0) {
                     ctx->playerName[--ctx->nameLen] = '\0';
                 }
@@ -909,9 +962,7 @@ void HandleInput(GameContext *ctx) {
                     SDL_StopTextInput();
                     ctx->globalState = STATE_HIGHSCORES;
                 }
-            }
-
-            if (ctx->globalState == STATE_MENU) {
+            } else if (ctx->globalState == STATE_MENU) {
                 if (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_n) {
                     ResetGame(ctx);
                     ctx->globalState = STATE_GAME;
@@ -919,22 +970,24 @@ void HandleInput(GameContext *ctx) {
                 if (e.key.keysym.sym == SDLK_h) {
                     ctx->globalState = STATE_HIGHSCORES;
                 }
-            }
+            } else if (ctx->globalState == STATE_GAME) {
+                // Toggle Developer Mode
+                if (e.key.keysym.sym == SDLK_p && !e.key.repeat)
+                    ctx->devMode = !ctx->devMode;
 
-            if (ctx->globalState == STATE_GAME) {
+                // W is also part of a combo
+                if (e.key.keysym.sym == SDLK_w)
+                    AddComboInput(ctx, 3);
+
                 if (e.key.keysym.sym == SDLK_n) {
                     ResetGame(ctx);
                 }
 
                 Entity *p = &ctx->player;
                 // Attacks cannot be interrupted
-                int isAttacking = (p->state == ATTACK_LIGHT || p->state == ATTACK_HEAVY ||
-                                   p->state == ATTACK_SPECIAL || p->state == ATTACK_SPECIAL2 ||
-                                   p->state == DASH_ATTACK);
+                if (p->state != DEAD && p->state != HURT && !IsAttacking(p->state)) {
 
-                if (p->state != DEAD && p->state != HURT && !isAttacking) {
-
-                    //  Q KEY (Light Attack)
+                    // Q KEY (Light Attack)
                     if (e.key.keysym.sym == SDLK_q) {
                         AddComboInput(ctx, 1); // 1 = Q
 
@@ -959,7 +1012,7 @@ void HandleInput(GameContext *ctx) {
                         }
                     }
 
-                    //  E KEY (Heavy Attack)
+                    // E KEY (Heavy Attack)
                     if (e.key.keysym.sym == SDLK_e) {
                         AddComboInput(ctx, 2); // 2 = E
 
@@ -989,10 +1042,15 @@ void HandleInput(GameContext *ctx) {
         }
 
         if (e.type == SDL_TEXTINPUT && ctx->globalState == STATE_NAME_INPUT) {
-            int textLen = strlen(e.text.text);
-            if (ctx->nameLen + textLen < 31) {
-                strcat(ctx->playerName, e.text.text);
-                ctx->nameLen += textLen;
+            // Skip repeats, so a key held since the fight does not fill in the name
+            if (ctx->keyRepeat)
+                continue;
+            for (const char *c = e.text.text; *c; c++) {
+                // The font only covers plain ASCII
+                if (*c >= 32 && *c < 127 && ctx->nameLen < (int)sizeof(ctx->playerName) - 1) {
+                    ctx->playerName[ctx->nameLen++] = *c;
+                    ctx->playerName[ctx->nameLen] = '\0';
+                }
             }
         }
     }
@@ -1017,20 +1075,8 @@ void HandleInput(GameContext *ctx) {
                 p->vy = -200;
             if (k[SDL_SCANCODE_S])
                 p->vy = 200;
-            if (p->z <= 0) {
-                if (p->vx != 0 || p->vy != 0) {
-                    if (p->state != ATTACK_LIGHT && p->state != ATTACK_HEAVY &&
-                        p->state != ATTACK_SPECIAL && p->state != ATTACK_SPECIAL2 &&
-                        p->state != DASH_ATTACK && p->state != HURT) {
-                        p->state = RUN;
-                    }
-                } else {
-                    if (p->state != ATTACK_LIGHT && p->state != ATTACK_HEAVY &&
-                        p->state != ATTACK_SPECIAL && p->state != ATTACK_SPECIAL2 &&
-                        p->state != DASH_ATTACK && p->state != HURT) {
-                        p->state = IDLE;
-                    }
-                }
+            if (p->z <= 0 && !IsAttacking(p->state) && p->state != HURT) {
+                p->state = (p->vx != 0 || p->vy != 0) ? RUN : IDLE;
             }
         }
     }
@@ -1079,8 +1125,7 @@ void UpdateLogic(GameContext *ctx) {
     Entity *p = &ctx->player;
     if (p->stateTimer > 0)
         p->stateTimer -= ctx->delta;
-    else if (p->state == ATTACK_LIGHT || p->state == ATTACK_HEAVY || p->state == ATTACK_SPECIAL ||
-             p->state == ATTACK_SPECIAL2 || p->state == DASH_ATTACK || p->state == HURT)
+    else if (IsAttacking(p->state) || p->state == HURT)
         p->state = IDLE;
 
     p->z += p->vz * ctx->delta;
@@ -1093,7 +1138,7 @@ void UpdateLogic(GameContext *ctx) {
 
     // Dash Movement (Auto-Move fast)
     if (p->state == DASH_ATTACK) {
-        p->vx = p->facing * 1000; // Super fast speed
+        p->vx = p->facing * 1000;
     }
 
     // MOVEMENT LOGIC (With Rock Collision)
@@ -1109,14 +1154,16 @@ void UpdateLogic(GameContext *ctx) {
     if (nextY > FLOOR_MAX_Y)
         nextY = FLOOR_MAX_Y;
 
-    if (!CheckCollision(nextX, p->y, ctx->obstacles, ctx->obstacleCount)) {
+    // If the player starts inside a rock, let them walk out of it
+    int stuck = CheckCollision(p->x, p->y, ctx->obstacles, ctx->obstacleCount);
+    if (stuck || !CheckCollision(nextX, p->y, ctx->obstacles, ctx->obstacleCount)) {
         p->x = nextX;
     }
-    if (!CheckCollision(p->x, nextY, ctx->obstacles, ctx->obstacleCount)) {
+    if (stuck || !CheckCollision(p->x, nextY, ctx->obstacles, ctx->obstacleCount)) {
         p->y = nextY;
     }
 
-    //  DEATH TIMER
+    // DEATH TIMER
     if (p->hp <= 0 && p->state != DEAD) {
         p->state = DEAD;
         p->vx = 0;
@@ -1125,10 +1172,10 @@ void UpdateLogic(GameContext *ctx) {
     }
 
     ctx->cameraX = p->x - (ctx->logicalW / 2);
-    if (ctx->cameraX < 0)
-        ctx->cameraX = 0;
     if (ctx->cameraX > ctx->stageWidth - ctx->logicalW)
         ctx->cameraX = ctx->stageWidth - ctx->logicalW;
+    if (ctx->cameraX < 0)
+        ctx->cameraX = 0;
 
     // Update projectiles
     UpdateProjectiles(ctx);
@@ -1149,10 +1196,6 @@ void UpdateLogic(GameContext *ctx) {
             if (e->enemyattackcooldown > 0)
                 e->enemyattackcooldown -= ctx->delta;
 
-            if (e->state == DEAD) {
-                e->active = 0;
-                continue;
-            }
             if (e->hp <= 0) {
                 e->state = DEAD;
                 e->active = 0;
@@ -1171,23 +1214,17 @@ void UpdateLogic(GameContext *ctx) {
                     e->facing = (p->x > e->x) ? 1 : -1;
                 }
 
-                static int dragonFireSpawned[100] = {0};
-                static double dragonAttackCooldown[100] = {0};
-
-                if (dragonAttackCooldown[i] > 0)
-                    dragonAttackCooldown[i] -= ctx->delta;
-
                 if (e->state == ATTACK_SPECIAL) {
-                    if (e->stateTimer > 1.4 && !dragonFireSpawned[i]) {
-                        SDL_Surface *fireAnim = (e->facing == 1) ? ctx->dFire_L : ctx->dFire_R;
+                    if (e->stateTimer > 1.4 && !e->fireSpawned) {
+                        SDL_Surface *fireAnim = (e->facing == 1) ? ctx->dFire_R : ctx->dFire_L;
                         int fW = fireAnim ? fireAnim->w / 9 : 50;
                         int fH = fireAnim ? fireAnim->h : 50;
                         SpawnProjectile(ctx, e->x + (e->facing * 40), e->y - 60, e->facing, fW, fH);
-                        dragonFireSpawned[i] = 1;
-                        dragonAttackCooldown[i] = 1.5;
+                        e->fireSpawned = 1;
+                        e->enemyattackcooldown = 1.5;
                     }
                 } else {
-                    dragonFireSpawned[i] = 0;
+                    e->fireSpawned = 0;
                 }
 
                 if (e->state != ATTACK_SPECIAL) {
@@ -1195,7 +1232,7 @@ void UpdateLogic(GameContext *ctx) {
                         e->state = WALK;
                         e->x += (p->x > e->x ? 1 : -1) * 60 * ctx->delta;
                         e->y += (p->y > e->y ? 1 : -1) * 40 * ctx->delta;
-                    } else if (dist < 250 && dist > 100 && dragonAttackCooldown[i] <= 0) {
+                    } else if (dist < 250 && dist > 100 && e->enemyattackcooldown <= 0) {
                         e->state = ATTACK_SPECIAL;
                         e->stateTimer = 1.5;
                         e->vx = 0;
@@ -1249,6 +1286,7 @@ void UpdateLogic(GameContext *ctx) {
                     }
                 }
             } else if (e->type == CHASER) {
+                e->facing = (p->x > e->x) ? 1 : -1;
                 if (dist > 50) {
                     e->state = WALK;
                     e->x += (p->x > e->x ? 1 : -1) * 100 * ctx->delta;
@@ -1268,11 +1306,8 @@ void UpdateLogic(GameContext *ctx) {
             if (e->x > ctx->stageWidth)
                 e->x = ctx->stageWidth;
 
-            //  PLAYER ATTACK LOGIC With Combo
-            if ((p->state == ATTACK_LIGHT || p->state == ATTACK_HEAVY ||
-                 p->state == ATTACK_SPECIAL || p->state == ATTACK_SPECIAL2 ||
-                 p->state == DASH_ATTACK) &&
-                p->stateTimer > 0.1) {
+            // Player hits enemy
+            if (IsAttacking(p->state) && p->stateTimer > 0.1) {
 
                 double r = (p->state == ATTACK_LIGHT) ? 90 : 100;
                 if (p->state == ATTACK_SPECIAL)
@@ -1313,16 +1348,17 @@ void UpdateLogic(GameContext *ctx) {
                         e->stateTimer = 0.3;
                         e->x += (p->x < e->x ? 20 : -20);
 
-                        //  Increase Hit Streak
+                        // Increase Hit Streak
                         ctx->hitStreak++;
                         ctx->hitStreakTimer = 3.0; // 3 seconds to keep streak alive
 
-                        //  Score Multiplier
+                        // Score Multiplier
                         ctx->score += (10 * ctx->hitStreak);
                     }
                 }
             }
 
+            // Enemy hits player (dragons only hurt with fireballs)
             if (e->type != SMALL_DRAGON &&
                 (e->state == ATTACK_LIGHT || e->state == ATTACK_SPECIAL) && e->stateTimer > 0.1) {
                 double range = 60;
@@ -1348,10 +1384,49 @@ void UpdateLogic(GameContext *ctx) {
 
     if (p->state == DEAD && p->stateTimer <= 0) {
         ctx->globalState = STATE_GAMEOVER;
-    }
-    if (p->x > ctx->stageWidth - 50 && activeEnemies == 0) {
+    } else if (p->hp > 0 && p->x > ctx->stageWidth - 50 && activeEnemies == 0) {
         ctx->globalState = STATE_WIN;
     }
+}
+
+void DrawBackground(GameContext *ctx) {
+    SDL_FillRect(ctx->screen, NULL, ctx->black);
+    if (!ctx->bgLayers[0].img) {
+        SDL_Rect floorRect = {(int)(0 - ctx->cameraX), FLOOR_MIN_Y, ctx->stageWidth,
+                              ctx->logicalH - FLOOR_MIN_Y};
+        SDL_FillRect(ctx->screen, &floorRect, ctx->darkGreen);
+    } else {
+        for (int i = 0; i < BG_LAYERS; i++) {
+            if (ctx->bgLayers[i].img) {
+                double startX = -ctx->cameraX * ctx->bgLayers[i].scrollSpeed;
+                int imgW = ctx->bgLayers[i].img->w;
+                int imgH = ctx->bgLayers[i].img->h;
+                double relX = fmod(startX, imgW);
+                if (relX > 0)
+                    relX -= imgW;
+                int drawY = ctx->logicalH - imgH;
+                for (double x = relX; x < ctx->logicalW; x += imgW) {
+                    SDL_Rect dst = {(int)x, drawY, imgW, imgH};
+                    SDL_BlitSurface(ctx->bgLayers[i].img, NULL, ctx->screen, &dst);
+                }
+            }
+        }
+    }
+}
+
+void DrawMenu(GameContext *ctx) {
+    if (ctx->menuBg) {
+        SDL_Rect destRect = {0, 0, ctx->logicalW, ctx->logicalH};
+        SDL_BlitScaled(ctx->menuBg, NULL, ctx->screen, &destRect);
+        return;
+    }
+    DrawBackground(ctx);
+    DrawBox(ctx->screen, ctx->logicalW / 2 - 260, 120, 520, 230, ctx->black);
+    DrawStringCentered(ctx, 150, "SAMURAI", 6);
+    DrawStringCentered(ctx, 210, "BEAT 'EM UP", 3);
+    DrawStringCentered(ctx, 265, "ENTER - PLAY", 2);
+    DrawStringCentered(ctx, 290, "H - HIGH SCORES", 2);
+    DrawStringCentered(ctx, 315, "ESC - QUIT", 2);
 }
 
 void DrawGame(GameContext *ctx) {
@@ -1362,7 +1437,7 @@ void DrawGame(GameContext *ctx) {
         int type; // 0 = Entity, 1 = Obstacle
     } RenderItem;
 
-    RenderItem items[200];
+    RenderItem items[MAX_STAGE_OBJECTS + 1]; // all stage objects and the player
     int count = 0;
 
     // 1. Add Enemies
@@ -1404,30 +1479,7 @@ void DrawGame(GameContext *ctx) {
         }
     }
 
-    SDL_FillRect(ctx->screen, NULL, ctx->black);
-
-    // Draw Background
-    if (!ctx->bgLayers[0].img) {
-        SDL_Rect floorRect = {(int)(0 - ctx->cameraX), FLOOR_MIN_Y, ctx->stageWidth,
-                              LOGICAL_HEIGHT - FLOOR_MIN_Y};
-        SDL_FillRect(ctx->screen, &floorRect, ctx->darkGreen);
-    } else {
-        for (int i = 0; i < 8; i++) {
-            if (ctx->bgLayers[i].img) {
-                double startX = -ctx->cameraX * ctx->bgLayers[i].scrollSpeed;
-                int imgW = ctx->bgLayers[i].img->w;
-                int imgH = ctx->bgLayers[i].img->h;
-                double relX = fmod(startX, imgW);
-                if (relX > 0)
-                    relX -= imgW;
-                int drawY = LOGICAL_HEIGHT - imgH + ctx->bgLayers[i].yOffset;
-                for (double x = relX; x < ctx->logicalW; x += imgW) {
-                    SDL_Rect dst = {(int)x, drawY, imgW, imgH};
-                    SDL_BlitSurface(ctx->bgLayers[i].img, NULL, ctx->screen, &dst);
-                }
-            }
-        }
-    }
+    DrawBackground(ctx);
 
     // 5. Draw All Items
     for (int i = 0; i < count; i++) {
@@ -1437,7 +1489,7 @@ void DrawGame(GameContext *ctx) {
             // Draw Rock
             Obstacle *obs = (Obstacle *)items[i].ptr;
             if (ctx->rockImg) {
-                // Force size to be small (60px)
+                // Draw 60 px wide, keeping the proportions
                 int targetW = 60;
                 int targetH = 60;
                 if (ctx->rockImg->w > 0) {
@@ -1449,6 +1501,9 @@ void DrawGame(GameContext *ctx) {
                 dest.x = (int)(obs->x - ctx->cameraX) - (dest.w / 2);
                 dest.y = (int)(obs->y) - dest.h + 10;
                 SDL_BlitScaled(ctx->rockImg, NULL, ctx->screen, &dest);
+            } else {
+                DrawBox(ctx->screen, (int)(obs->x - ctx->cameraX) - 30, (int)obs->y - 25, 60, 35,
+                        ctx->darkGreen);
             }
         }
     }
@@ -1470,7 +1525,9 @@ void DrawGame(GameContext *ctx) {
     DrawString(ctx->screen, 25, 35, buf, ctx->charset);
 
     // Draw Combo Visuals (Top Right)
-    if (ctx->comboTextTimer > 0 && ctx->comboText) {
+    if (ctx->comboTextTimer > 0 && !ctx->comboText) {
+        DrawStringScaled(ctx->screen, ctx->logicalW - 154, 25, "COMBO!", ctx->charset, 3);
+    } else if (ctx->comboTextTimer > 0) {
         int frames = 7;
         int frameW = ctx->comboText->w / frames;
         int frameH = ctx->comboText->h;
@@ -1485,50 +1542,41 @@ void DrawGame(GameContext *ctx) {
         SDL_BlitScaled(ctx->comboText, &src, ctx->screen, &dst);
     }
 
-    //  Draw HIT STREAK (HIT X #)
-    if (ctx->hitStreak > 0) {
-        float scale = 1.0f;
-        int startX = ctx->logicalW - 100; // top-right
-        int startY = 60;                  // Below COMBO text
+    // Hit streak, under the combo text
+    if (ctx->hitStreak > 0 && (!ctx->hitTextImg || !ctx->xImg)) {
+        char streakBuf[32];
+        snprintf(streakBuf, sizeof(streakBuf), "HIT x%d", ctx->hitStreak);
+        int width = (int)strlen(streakBuf) * 16;
+        DrawStringScaled(ctx->screen, ctx->logicalW - 10 - width, 70, streakBuf, ctx->charset, 2);
+    } else if (ctx->hitStreak > 0) {
+        int startX = ctx->logicalW - 100;
+        int startY = 90;
 
-        // 1. Draw "HIT"
-        if (ctx->hitTextImg) {
-            // Assume 10 frames of animation for HIT
-            int hFrames = 10;
-            int hW = ctx->hitTextImg->w / hFrames;
-            int hH = ctx->hitTextImg->h;
-            int curH = (int)(SDL_GetTicks() / 100) % hFrames;
+        // Animated "HIT" text
+        int hFrames = 63;
+        int hW = ctx->hitTextImg->w / hFrames;
+        int curH = (int)(SDL_GetTicks() / 30) % hFrames;
+        SDL_Rect hitSrc = {curH * hW, 0, hW, ctx->hitTextImg->h};
+        SDL_Rect hitDst = {startX, startY, hW, ctx->hitTextImg->h};
+        SDL_BlitSurface(ctx->hitTextImg, &hitSrc, ctx->screen, &hitDst);
+        startY += 60;
 
-            SDL_Rect src = {curH * hW, 0, hW, hH};
-            SDL_Rect dst = {startX, startY, (int)(hW * scale), (int)(hH * scale)};
-            SDL_BlitScaled(ctx->hitTextImg, &src, ctx->screen, &dst);
-
-            //  Move Y down further for the next line
-            startY += 60;
-        }
-
-        // Reset X to align the next line with HIT
-        startX = ctx->logicalW - 100;
-
-        // 2. Draw "X"
-        if (ctx->xImg) {
-            SDL_Rect dst = {startX, startY, (int)(ctx->xImg->w * scale),
-                            (int)(ctx->xImg->h * scale)};
-            SDL_BlitScaled(ctx->xImg, NULL, ctx->screen, &dst);
-            startX += (int)(ctx->xImg->w * scale) + 5;
-        }
-
-        // 3. Draw Number (Streak)
+        // "X" and the streak number on the next line, aligned to the right edge
         char numBuf[16];
-        snprintf(numBuf, 16, "%d", ctx->hitStreak);
-        for (int i = 0; i < (int)strlen(numBuf); i++) {
-            int digit = numBuf[i] - '0';
-            if (digit >= 0 && digit <= 9 && ctx->numImgs[digit]) {
-                SDL_Rect dst = {startX, startY, (int)(ctx->numImgs[digit]->w * scale),
-                                (int)(ctx->numImgs[digit]->h * scale)};
-                SDL_BlitScaled(ctx->numImgs[digit], NULL, ctx->screen, &dst);
-                startX += (int)(ctx->numImgs[digit]->w * scale) + 2;
-            }
+        snprintf(numBuf, sizeof(numBuf), "%d", ctx->hitStreak);
+        int digitW = 34;
+        startX = ctx->logicalW - 10 - ctx->xImg->w - (int)strlen(numBuf) * digitW;
+        SDL_Rect xDst = {startX, startY, ctx->xImg->w, ctx->xImg->h};
+        SDL_BlitSurface(ctx->xImg, NULL, ctx->screen, &xDst);
+        startX += ctx->xImg->w;
+
+        for (int i = 0; numBuf[i]; i++) {
+            SDL_Surface *digitImg = ctx->numImgs[numBuf[i] - '0'];
+            if (!digitImg)
+                continue;
+            SDL_Rect dst = {startX, startY, digitImg->w, digitImg->h};
+            SDL_BlitSurface(digitImg, NULL, ctx->screen, &dst);
+            startX += digitW;
         }
     }
 
@@ -1556,9 +1604,6 @@ void DrawGame(GameContext *ctx) {
             break;
         case RUN:
             sName = "RUN";
-            break;
-        case JUMP:
-            sName = "JUMP";
             break;
         case ATTACK_LIGHT:
             sName = "LIGHT ATK";
@@ -1590,236 +1635,234 @@ void DrawGame(GameContext *ctx) {
     }
 }
 
-int main(int argc, char *argv[]) {
+// Every sprite sheet faces right, so the left version is made by mirroring its frames
+void LoadAssets(GameContext *ctx) {
+    ctx->charset = LoadSprite("cs8x8.bmp");
+    ctx->menuBg = LoadImage("menu.bmp");
+    ctx->highscoresBg = LoadImage("highscores.bmp");
 
-    GameContext ctx = {0};
-    if (SDL_Init(SDL_INIT_EVERYTHING) != 0) {
+    const char *bgNames[BG_LAYERS] = {"sky.bmp",  "back_trees.bmp", "crypt.bmp", "graves.bmp",
+                                      "wall.bmp", "ground.bmp",     "bones.bmp", "tree.bmp"};
+    // Far layers scroll slower than near ones
+    double speeds[BG_LAYERS] = {0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 1.0, 1.2};
+    for (int i = 0; i < BG_LAYERS; i++) {
+        char bgPath[128];
+        snprintf(bgPath, sizeof(bgPath), "background/%s", bgNames[i]);
+        SDL_Surface *rawImg = LoadImage(bgPath);
+        if (!rawImg) {
+            printf("Warning: images/%s not found\n", bgPath);
+            continue;
+        }
+        ctx->bgLayers[i].img = ScaleSurface(rawImg, (float)LOGICAL_HEIGHT / rawImg->h);
+        ctx->bgLayers[i].scrollSpeed = speeds[i];
+    }
+
+    // Player
+    ctx->pIdle_R = LoadSprite("samurai/Idle.bmp");
+    ctx->pIdle_L = FlipAnim(ctx->pIdle_R, 6);
+    ctx->pRun_R = LoadSprite("samurai/Run.bmp");
+    ctx->pRun_L = FlipAnim(ctx->pRun_R, 8);
+    ctx->pJump_R = LoadSprite("samurai/Jump.bmp");
+    ctx->pJump_L = FlipAnim(ctx->pJump_R, 12);
+    ctx->pAtk1_R = LoadSprite("samurai/Attack_1.bmp");
+    ctx->pAtk1_L = FlipAnim(ctx->pAtk1_R, 6);
+    ctx->pAtk2_R = LoadSprite("samurai/Attack_2.bmp");
+    ctx->pAtk2_L = FlipAnim(ctx->pAtk2_R, 4);
+    ctx->pAtk3_R = LoadSprite("samurai/Attack_3.bmp");
+    ctx->pAtk3_L = FlipAnim(ctx->pAtk3_R, 3);
+    ctx->pAtk4_R = LoadSprite("samurai/Attack_4.bmp");
+    ctx->pAtk4_L = FlipAnim(ctx->pAtk4_R, 4);
+    ctx->pShield_R = LoadSprite("samurai/Shield.bmp");
+    ctx->pShield_L = FlipAnim(ctx->pShield_R, 2);
+    ctx->pHurt_R = LoadSprite("samurai/Hurt.bmp");
+    ctx->pHurt_L = FlipAnim(ctx->pHurt_R, 2);
+    ctx->pDead_R = LoadSprite("samurai/Dead.bmp");
+    ctx->pDead_L = FlipAnim(ctx->pDead_R, 3);
+
+    ctx->rockImg = LoadSprite("rock.bmp");
+    ctx->comboText = LoadSprite("combo.bmp");
+    ctx->hitTextImg = LoadSprite("hit/hit.bmp");
+    ctx->xImg = LoadSprite("hit/x.bmp");
+    for (int i = 0; i < 10; i++) {
+        char numPath[64];
+        snprintf(numPath, sizeof(numPath), "hit/%d.bmp", i);
+        ctx->numImgs[i] = LoadSprite(numPath);
+    }
+
+    // Dragon
+    ctx->dIdle_R = LoadStitchedAnim("small_dragon/Idle", 3);
+    ctx->dIdle_L = FlipAnim(ctx->dIdle_R, 3);
+    ctx->dWalk_R = LoadStitchedAnim("small_dragon/Walk", 4);
+    ctx->dWalk_L = FlipAnim(ctx->dWalk_R, 4);
+    ctx->dAtk_R = LoadStitchedAnim("small_dragon/Attack", 3);
+    ctx->dAtk_L = FlipAnim(ctx->dAtk_R, 3);
+    ctx->dFire_R = LoadStitchedAnim("small_dragon/Fire_Attack", 9);
+    ctx->dFire_L = FlipAnim(ctx->dFire_R, 9);
+    ctx->dHurt_R = LoadStitchedAnim("small_dragon/Hurt", 2);
+    ctx->dHurt_L = FlipAnim(ctx->dHurt_R, 2);
+    ctx->dDead_R = LoadStitchedAnim("small_dragon/Death", 4);
+    ctx->dDead_L = FlipAnim(ctx->dDead_R, 4);
+
+    // Lizard (CHARGER)
+    ctx->lIdle_R = LoadStitchedAnim("lizard/Idle", 3);
+    ctx->lIdle_L = FlipAnim(ctx->lIdle_R, 3);
+    ctx->lWalk_R = LoadStitchedAnim("lizard/Walk", 6);
+    ctx->lWalk_L = FlipAnim(ctx->lWalk_R, 6);
+    ctx->lAtk_R = LoadStitchedAnim("lizard/Attack", 5);
+    ctx->lAtk_L = FlipAnim(ctx->lAtk_R, 5);
+    ctx->lHurt_R = LoadStitchedAnim("lizard/Hurt", 2);
+    ctx->lHurt_L = FlipAnim(ctx->lHurt_R, 2);
+    ctx->lDead_R = LoadStitchedAnim("lizard/Death", 6);
+    ctx->lDead_L = FlipAnim(ctx->lDead_R, 6);
+
+    // Demon
+    ctx->dmIdle_R = LoadStitchedAnim("demon/Idle", 3);
+    ctx->dmIdle_L = FlipAnim(ctx->dmIdle_R, 3);
+    ctx->dmWalk_R = LoadStitchedAnim("demon/Walk", 6);
+    ctx->dmWalk_L = FlipAnim(ctx->dmWalk_R, 6);
+    ctx->dmAtk_R = LoadStitchedAnim("demon/Attack", 4);
+    ctx->dmAtk_L = FlipAnim(ctx->dmAtk_R, 4);
+    ctx->dmHurt_R = LoadStitchedAnim("demon/Hurt", 2);
+    ctx->dmHurt_L = FlipAnim(ctx->dmHurt_R, 2);
+    ctx->dmDead_R = LoadStitchedAnim("demon/Death", 6);
+    ctx->dmDead_L = FlipAnim(ctx->dmDead_R, 6);
+}
+
+// Frees everything the game allocated. SDL_FreeSurface and free accept NULL.
+void Cleanup(GameContext *ctx) {
+    SDL_Surface *sprites[] = {
+        ctx->pIdle_R,  ctx->pIdle_L,  ctx->pRun_R,    ctx->pRun_L,    ctx->pJump_R, ctx->pJump_L,
+        ctx->pAtk1_R,  ctx->pAtk1_L,  ctx->pAtk2_R,   ctx->pAtk2_L,   ctx->pAtk3_R, ctx->pAtk3_L,
+        ctx->pAtk4_R,  ctx->pAtk4_L,  ctx->pShield_R, ctx->pShield_L, ctx->pHurt_R, ctx->pHurt_L,
+        ctx->pDead_R,  ctx->pDead_L,  ctx->dIdle_R,   ctx->dIdle_L,   ctx->dWalk_R, ctx->dWalk_L,
+        ctx->dAtk_R,   ctx->dAtk_L,   ctx->dFire_R,   ctx->dFire_L,   ctx->dHurt_R, ctx->dHurt_L,
+        ctx->dDead_R,  ctx->dDead_L,  ctx->lIdle_R,   ctx->lIdle_L,   ctx->lWalk_R, ctx->lWalk_L,
+        ctx->lAtk_R,   ctx->lAtk_L,   ctx->lHurt_R,   ctx->lHurt_L,   ctx->lDead_R, ctx->lDead_L,
+        ctx->dmIdle_R, ctx->dmIdle_L, ctx->dmWalk_R,  ctx->dmWalk_L,  ctx->dmAtk_R, ctx->dmAtk_L,
+        ctx->dmHurt_R, ctx->dmHurt_L, ctx->dmDead_R,  ctx->dmDead_L};
+    int spriteCount = sizeof(sprites) / sizeof(sprites[0]);
+    for (int i = 0; i < spriteCount; i++)
+        SDL_FreeSurface(sprites[i]);
+    for (int i = 0; i < BG_LAYERS; i++)
+        SDL_FreeSurface(ctx->bgLayers[i].img);
+    for (int i = 0; i < 10; i++)
+        SDL_FreeSurface(ctx->numImgs[i]);
+    SDL_FreeSurface(ctx->charset);
+    SDL_FreeSurface(ctx->menuBg);
+    SDL_FreeSurface(ctx->highscoresBg);
+    SDL_FreeSurface(ctx->rockImg);
+    SDL_FreeSurface(ctx->comboText);
+    SDL_FreeSurface(ctx->hitTextImg);
+    SDL_FreeSurface(ctx->xImg);
+    SDL_FreeSurface(ctx->screen);
+    FreeStage(ctx);
+
+    if (ctx->scrtex)
+        SDL_DestroyTexture(ctx->scrtex);
+    if (ctx->renderer)
+        SDL_DestroyRenderer(ctx->renderer);
+    if (ctx->window)
+        SDL_DestroyWindow(ctx->window);
+    SDL_Quit();
+}
+
+int main(int /*argc*/, char * /*argv*/[]) {
+    GameContext ctx = {};
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         printf("SDL Init Failed: %s\n", SDL_GetError());
         return 1;
     }
 
+    // Fixed height, width chosen to match the shape of the screen
     SDL_DisplayMode dm;
     if (SDL_GetDesktopDisplayMode(0, &dm) != 0) {
         dm.w = 1920;
         dm.h = 1080;
+        dm.refresh_rate = 60;
     }
+    if (dm.refresh_rate <= 0)
+        dm.refresh_rate = 60;
+    Uint32 minFrame = 1000 / dm.refresh_rate; // shortest frame in milliseconds
     float aspect = (float)dm.w / (float)dm.h;
     ctx.logicalH = LOGICAL_HEIGHT;
     ctx.logicalW = (int)(ctx.logicalH * aspect);
 
     ctx.window =
-        SDL_CreateWindow("Samurai Beatemup", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 0, 0,
-                         SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
-
-    ctx.renderer = SDL_CreateRenderer(ctx.window, -1, SDL_RENDERER_ACCELERATED);
-    SDL_RenderSetLogicalSize(ctx.renderer, ctx.logicalW, ctx.logicalH);
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
-
+        SDL_CreateWindow("Samurai Beatemup", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, dm.w,
+                         dm.h, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (ctx.window) {
+        ctx.renderer = SDL_CreateRenderer(ctx.window, -1,
+                                          SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!ctx.renderer)
+            ctx.renderer = SDL_CreateRenderer(ctx.window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (ctx.renderer) {
+        SDL_RenderSetLogicalSize(ctx.renderer, ctx.logicalW, ctx.logicalH);
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+        ctx.scrtex = SDL_CreateTexture(ctx.renderer, SDL_PIXELFORMAT_ARGB8888,
+                                       SDL_TEXTUREACCESS_STREAMING, ctx.logicalW, ctx.logicalH);
+    }
     ctx.screen = SDL_CreateRGBSurface(0, ctx.logicalW, ctx.logicalH, 32, 0x00FF0000, 0x0000FF00,
                                       0x000000FF, 0xFF000000);
-    ctx.scrtex = SDL_CreateTexture(ctx.renderer, SDL_PIXELFORMAT_ARGB8888,
-                                   SDL_TEXTUREACCESS_STREAMING, ctx.logicalW, ctx.logicalH);
-
-    ctx.charset = SDL_LoadBMP("./images/cs8x8.bmp");
-    if (ctx.charset)
-        AutoColorKey(ctx.charset);
-
-    // Load Menu Background
-    ctx.menuBg = SDL_LoadBMP("./images/menu.bmp");
-    ctx.highscoresBg = SDL_LoadBMP("./images/highscores.bmp");
-
-    const char *bgNames[] = {"sky.bmp",  "back_trees.bmp", "crypt.bmp", "graves.bmp",
-                             "wall.bmp", "ground.bmp",     "bones.bmp", "tree.bmp"};
-    double speeds[8] = {0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 1.0, 1.2};
-    int yOffsets[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    char bgPath[128];
-    float globalScale = 1.0f;
-    char text[30];
-
-    for (int i = 0; i < 8; i++) {
-        snprintf(bgPath, sizeof(bgPath), "./images/background/%s", bgNames[i]);
-        SDL_Surface *rawImg = SDL_LoadBMP(bgPath);
-        if (!rawImg) {
-            printf("Warning: BG %s not found at %s\n", bgNames[i], bgPath);
-            ctx.bgLayers[i].img = NULL;
-        } else {
-            if (i == 0) {
-                globalScale = (float)LOGICAL_HEIGHT / (float)rawImg->h;
-                ctx.bgLayers[i].img = ScaleSurface(rawImg, globalScale);
-            } else {
-                ctx.bgLayers[i].img = ScaleSurface(rawImg, globalScale);
-            }
-            ctx.bgLayers[i].scrollSpeed = speeds[i];
-            ctx.bgLayers[i].yOffset = yOffsets[i];
-        }
+    if (!ctx.scrtex || !ctx.screen) {
+        printf("Cannot create the window: %s\n", SDL_GetError());
+        Cleanup(&ctx);
+        return 1;
     }
 
-    // Player
-    ctx.pIdle_R = SDL_LoadBMP("./images/samurai/Idle.bmp");
-    AutoColorKey(ctx.pIdle_R);
-    ctx.pRun_R = SDL_LoadBMP("./images/samurai/Run.bmp");
-    AutoColorKey(ctx.pRun_R);
-    ctx.pJump_R = SDL_LoadBMP("./images/samurai/Jump.bmp");
-    AutoColorKey(ctx.pJump_R);
-    ctx.pAtk1_R = SDL_LoadBMP("./images/samurai/Attack_1.bmp");
-    AutoColorKey(ctx.pAtk1_R);
-    ctx.pAtk2_R = SDL_LoadBMP("./images/samurai/Attack_2.bmp");
-    AutoColorKey(ctx.pAtk2_R);
-
-    // Special Attack 1
-    ctx.pAtk3_R = SDL_LoadBMP("./images/samurai/Attack_3.bmp");
-    AutoColorKey(ctx.pAtk3_R);
-
-    // Special Attack 2
-    ctx.pAtk4_R = SDL_LoadBMP("./images/samurai/Attack_4.bmp");
-    AutoColorKey(ctx.pAtk4_R);
-
-    ctx.pShield_R = SDL_LoadBMP("./images/samurai/Shield.bmp");
-    AutoColorKey(ctx.pShield_R);
-
-    ctx.pIdle_L = FlipSurface(ctx.pIdle_R);
-    ctx.pRun_L = FlipSurface(ctx.pRun_R);
-    ctx.pJump_L = FlipSurface(ctx.pJump_R);
-    ctx.pAtk1_L = FlipSurface(ctx.pAtk1_R);
-    ctx.pAtk2_L = FlipSurface(ctx.pAtk2_R);
-
-    // Flip Specials using FlipAnim (Frames, not Surface)
-    ctx.pAtk3_L = FlipAnim(ctx.pAtk3_R, 3); // 3 frames
-    ctx.pAtk4_L = FlipAnim(ctx.pAtk4_R, 4); // 4 frames
-
-    ctx.pShield_L = FlipSurface(ctx.pShield_R);
-
-    // PLAYER DEAD/HURT
-    ctx.pHurt_R = SDL_LoadBMP("./images/samurai/Hurt.bmp");
-    AutoColorKey(ctx.pHurt_R);
-    ctx.pDead_R = SDL_LoadBMP("./images/samurai/Dead.bmp");
-    AutoColorKey(ctx.pDead_R);
-    ctx.pHurt_L = FlipSurface(ctx.pHurt_R);
-    ctx.pDead_L = FlipSurface(ctx.pDead_R);
-
-    // Load Obstacle (Rock)
-    ctx.rockImg = SDL_LoadBMP("./images/rock.bmp");
-    if (ctx.rockImg)
-        AutoColorKey(ctx.rockImg);
-
-    // Load Combo Visuals
-    ctx.comboText = SDL_LoadBMP("./images/combo.bmp");
-    if (ctx.comboText)
-        AutoColorKey(ctx.comboText);
-
-    //  Load HIT
-    ctx.hitTextImg = SDL_LoadBMP("./images/hit/hit.bmp");
-    if (ctx.hitTextImg)
-        AutoColorKey(ctx.hitTextImg);
-    ctx.xImg = SDL_LoadBMP("./images/hit/x.bmp");
-    if (ctx.xImg)
-        AutoColorKey(ctx.xImg);
-
-    for (int i = 0; i < 10; i++) {
-        char buf[64];
-        snprintf(buf, 64, "./images/hit/%d.bmp", i);
-        ctx.numImgs[i] = SDL_LoadBMP(buf);
-        if (ctx.numImgs[i])
-            AutoColorKey(ctx.numImgs[i]);
+    LoadAssets(&ctx);
+    if (!ctx.charset) {
+        printf("Cannot load images/cs8x8.bmp. Run the game from the project folder.\n");
+        Cleanup(&ctx);
+        return 1;
     }
-
-    // Dragon
-    ctx.dIdle_L = LoadStitchedAnim("./images/small_dragon/Idle", 3);
-    ctx.dWalk_L = LoadStitchedAnim("./images/small_dragon/Walk", 4);
-    ctx.dAtk_L = LoadStitchedAnim("./images/small_dragon/Attack", 3);
-    ctx.dFire_L = LoadStitchedAnim("./images/small_dragon/Fire_Attack", 9);
-    ctx.dHurt_L = LoadStitchedAnim("./images/small_dragon/Hurt", 2);
-    ctx.dDead_L = LoadStitchedAnim("./images/small_dragon/Death", 4);
-
-    if (!ctx.dFire_L)
-        ctx.dFire_L = ctx.dAtk_L;
-    ctx.dIdle_R = FlipAnim(ctx.dIdle_L, 3);
-    ctx.dWalk_R = FlipAnim(ctx.dWalk_L, 4);
-    ctx.dAtk_R = FlipAnim(ctx.dAtk_L, 3);
-    ctx.dFire_R = FlipAnim(ctx.dFire_L, 9);
-    ctx.dHurt_R = FlipAnim(ctx.dHurt_L, 2);
-    ctx.dDead_R = FlipAnim(ctx.dDead_L, 4);
-
-    // Lizard
-    ctx.lIdle_L = LoadStitchedAnim("./images/lizard/Idle", 3);
-    ctx.lWalk_L = LoadStitchedAnim("./images/lizard/Walk", 6);
-    ctx.lAtk_L = LoadStitchedAnim("./images/lizard/Attack", 5);
-    ctx.lHurt_L = LoadStitchedAnim("./images/lizard/Hurt", 2);
-    ctx.lDead_L = LoadStitchedAnim("./images/lizard/Death", 6);
-    ctx.lIdle_R = FlipAnim(ctx.lIdle_L, 3);
-    ctx.lWalk_R = FlipAnim(ctx.lWalk_L, 6);
-    ctx.lAtk_R = FlipAnim(ctx.lAtk_L, 5);
-    ctx.lHurt_R = FlipAnim(ctx.lHurt_L, 2);
-    ctx.lDead_R = FlipAnim(ctx.lDead_L, 6);
-
-    // Demon
-    ctx.dmIdle_L = LoadStitchedAnim("./images/demon/Idle", 3);
-    ctx.dmWalk_L = LoadStitchedAnim("./images/demon/Walk", 6);
-    ctx.dmAtk_L = LoadStitchedAnim("./images/demon/Attack", 5);
-    ctx.dmHurt_L = LoadStitchedAnim("./images/demon/Hurt", 2);
-    ctx.dmDead_L = LoadStitchedAnim("./images/demon/Death", 6);
-    ctx.dmIdle_R = FlipAnim(ctx.dmIdle_L, 3);
-    ctx.dmWalk_R = FlipAnim(ctx.dmWalk_L, 6);
-    ctx.dmAtk_R = FlipAnim(ctx.dmAtk_L, 5);
-    ctx.dmHurt_R = FlipAnim(ctx.dmHurt_L, 2);
-    ctx.dmDead_R = FlipAnim(ctx.dmDead_L, 6);
 
     ctx.black = 0x000000;
     ctx.green = 0x005500;
     ctx.darkGreen = 0x003300;
     ctx.red = 0xAA0000;
     ctx.blue = 0x0000AA;
-    ctx.white = 0xFFFFFF;
-    ctx.yellow = 0xFFFF00;
-
     ctx.globalState = STATE_MENU;
-    ctx.t1 = SDL_GetTicks();
-
-    // Initialize projectiles
-    for (int i = 0; i < MAX_PROJECTILES; i++) {
-        ctx.projectiles[i].active = 0;
-    }
 
     while (!ctx.quit) {
+        Uint32 frameStart = SDL_GetTicks();
         HandleInput(&ctx);
 
         if (ctx.globalState == STATE_GAME) {
             UpdateLogic(&ctx);
             DrawGame(&ctx);
-            DrawString(ctx.screen, 100, 100, "A,B,C,D,E,F,G,H,I", ctx.charset);
         } else if (ctx.globalState == STATE_WIN || ctx.globalState == STATE_GAMEOVER) {
             // Transition to name input
+            ctx.won = (ctx.globalState == STATE_WIN);
             ctx.globalState = STATE_NAME_INPUT;
             ctx.playerName[0] = '\0';
             ctx.nameLen = 0;
             SDL_StartTextInput();
         } else if (ctx.globalState == STATE_NAME_INPUT) {
+            char scoreBuf[32];
+            snprintf(scoreBuf, sizeof(scoreBuf), "SCORE: %d", ctx.score);
             SDL_FillRect(ctx.screen, NULL, ctx.black);
-            DrawString(ctx.screen, 200, 200, "GAME OVER - ENTER NAME:", ctx.charset);
-            DrawString(ctx.screen, 200, 230, ctx.playerName, ctx.charset);
-
+            DrawStringCentered(&ctx, 130, ctx.won ? "YOU WIN!" : "GAME OVER", 4);
+            DrawStringCentered(&ctx, 180, scoreBuf, 1);
+            DrawStringCentered(&ctx, 220, "ENTER NAME:", 1);
+            DrawStringCentered(&ctx, 240, ctx.playerName, 2);
         } else if (ctx.globalState == STATE_HIGHSCORES) {
             DrawHighScores(&ctx);
         } else {
-            // Draw custom menu background
-            if (ctx.menuBg) {
-                SDL_Rect destRect = {0, 0, ctx.logicalW, ctx.logicalH};
-                SDL_BlitScaled(ctx.menuBg, NULL, ctx.screen, &destRect);
-            } else {
-                SDL_FillRect(ctx.screen, NULL, ctx.black);
-            }
+            DrawMenu(&ctx);
         }
 
         SDL_UpdateTexture(ctx.scrtex, NULL, ctx.screen->pixels, ctx.screen->pitch);
+        SDL_RenderClear(ctx.renderer);
         SDL_RenderCopy(ctx.renderer, ctx.scrtex, NULL, NULL);
         SDL_RenderPresent(ctx.renderer);
+
+        // Without vsync, wait here so the game does not run faster than the screen
+        Uint32 frameTime = SDL_GetTicks() - frameStart;
+        if (frameTime < minFrame)
+            SDL_Delay(minFrame - frameTime);
     }
 
-    if (ctx.enemies)
-        free(ctx.enemies);
-    if (ctx.menuBg)
-        SDL_FreeSurface(ctx.menuBg);
-    SDL_Quit();
+    Cleanup(&ctx);
     return 0;
 }

@@ -1,0 +1,16 @@
+# Build output
+/samurai
+*.o
+*.dSYM/
+
+.DS_Store
+scores.txt
+
+# Art that may not be redistributed (the game uses images/placeholder/ instead)
+/images/samurai/
+/images/hit/
+/images/menu.bmp
+/images/highscores.bmp
+/images/combo.bmp
+/images/rock.bmp
+/images/eti.bmp
