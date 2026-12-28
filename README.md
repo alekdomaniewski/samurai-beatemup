@@ -73,7 +73,7 @@ make run
 
 The game runs fullscreen. It loads `images/` and `stage.txt` from the current folder.
 
-`make debug` builds with AddressSanitizer and UndefinedBehaviorSanitizer. Run `make clean` before going back to a normal build.
+`make debug` builds with AddressSanitizer and UndefinedBehaviorSanitizer. Run `make clean` before going back to a normal build. On Linux, LeakSanitizer may report a small leak from libdbus, which SDL loads. It is not from the game.
 
 ## How it works
 

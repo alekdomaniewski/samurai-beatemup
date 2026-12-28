@@ -570,7 +570,7 @@ int load_stage(GameContext *ctx, const char *filename) {
             // LOAD ROCK
             ctx->obstacles[rIdx].x = (double)sx;
             ctx->obstacles[rIdx].y = (double)sy;
-            ctx->obstacles[rIdx].w = 60; // Collision box, smaller than the image
+            ctx->obstacles[rIdx].w = 60; // Collision box, lower than the image
             ctx->obstacles[rIdx].h = 25;
             rIdx++;
         } else {
@@ -976,7 +976,7 @@ void HandleInput(GameContext *ctx) {
                     ctx->devMode = !ctx->devMode;
 
                 // W is also part of a combo
-                if (e.key.keysym.sym == SDLK_w)
+                if (e.key.keysym.sym == SDLK_w && !e.key.repeat)
                     AddComboInput(ctx, 3);
 
                 if (e.key.keysym.sym == SDLK_n) {
