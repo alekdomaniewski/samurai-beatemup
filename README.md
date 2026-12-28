@@ -2,7 +2,7 @@
 
 A side-scrolling beat 'em up written in C-style C++ with SDL2 as its only library. All the game code is in one file, `main.cpp`.
 
-This was a first-semester university project at Gdańsk University of Technology (winter 2025/26). It was cleaned up in December 2026.
+I made this project in my first year of university, at Gdańsk University of Technology (first semester, winter 2025/26). I cleaned it up in December 2026.
 
 ![Gameplay: the samurai fighting enemies while the combo and hit counters update](docs/gameplay.gif)
 
