@@ -102,3 +102,5 @@ The screenshots above use a samurai character and some other graphics that are n
 <img src="docs/fresh-clone.png" width="70%" alt="The game as it looks in a fresh clone, with a placeholder swordsman and rocks">
 
 Enemy sprites and backgrounds are by [CraftPix.net](https://craftpix.net/), under [OGA-BY 3.0](https://static.opengameart.org/OGA-BY-3.0.txt). Sources and details are in [images/CREDITS.md](images/CREDITS.md).
+
+The 8x8 font (`images/cs8x8.bmp`) and the original `DrawString` function come from the starter code given out in the course.
